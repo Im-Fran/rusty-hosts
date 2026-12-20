@@ -277,6 +277,7 @@ impl App {
                 "quit" => {
                     let tlds: Vec<String> = self.resolvers.iter().cloned().collect();
                     system::remove_resolvers(&tlds);
+                    let _ = std::fs::remove_file(config::pidfile());
                     return true;
                 }
                 "settings" => {
@@ -320,14 +321,107 @@ fn background() -> ! {
         .process_group(0) // grupo propio: Ctrl-C o cerrar la terminal no lo mata
         .spawn()
         .expect("no se pudo lanzar en segundo plano");
-    println!("Rusty Hosts corriendo en segundo plano (pid {}). Para detenerlo: pkill rusty-hosts", child.id());
+    println!("Rusty Hosts corriendo en segundo plano (pid {}). Para detenerlo: rusty-hosts stop", child.id());
+    std::process::exit(0)
+}
+
+/// `--install`: copia el binario a ~/.local/bin/rusty-hosts.
+fn install() -> ! {
+    let home = std::env::var("HOME").expect("HOME no definido");
+    let dir = std::path::Path::new(&home).join(".local/bin");
+    let dest = dir.join("rusty-hosts");
+    let res = std::fs::create_dir_all(&dir)
+        .and_then(|_| {
+            let _ = std::fs::remove_file(&dest); // archivo nuevo: macOS invalida la firma si se sobrescribe en sitio
+            std::fs::copy(std::env::current_exe()?, &dest)
+        });
+    if let Err(e) = res {
+        eprintln!("No se pudo instalar en {}: {e}", dest.display());
+        std::process::exit(1);
+    }
+    println!("Instalado en {}", dest.display());
+    if !std::env::var("PATH").unwrap_or_default().split(':').any(|p| std::path::Path::new(p) == dir) {
+        println!("Agrega {} a tu PATH, p. ej.: export PATH=\"$HOME/.local/bin:$PATH\"", dir.display());
+    }
+    println!("Uso: rusty-hosts --background");
+    std::process::exit(0)
+}
+
+fn running(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim().ends_with("rusty-hosts"))
+}
+
+/// `stop`: detiene la instancia en segundo plano y limpia /etc/resolver (pide contraseña si hay algo que borrar).
+fn stop() -> ! {
+    let pid = std::fs::read_to_string(config::pidfile()).ok().and_then(|s| s.trim().parse::<u32>().ok());
+    let Some(pid) = pid.filter(|p| running(*p)) else {
+        eprintln!("Rusty Hosts no está corriendo.");
+        std::process::exit(1);
+    };
+    let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+    for _ in 0..30 {
+        if !running(pid) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = std::fs::remove_file(config::pidfile());
+    system::remove_resolvers(&system::our_resolvers());
+    println!("Rusty Hosts detenido.");
+    std::process::exit(0)
+}
+
+/// `enable` / `disable`: LaunchAgent que inicia la app al iniciar sesión.
+fn autostart(on: bool) -> ! {
+    let home = std::env::var("HOME").expect("HOME no definido");
+    let plist = std::path::Path::new(&home).join("Library/LaunchAgents/com.im-fran.rusty-hosts.plist");
+    if !on {
+        let _ = std::fs::remove_file(&plist);
+        println!("Inicio automático desactivado.");
+        std::process::exit(0)
+    }
+    // Preferir la copia instalada: el binario de target/ desaparece con `cargo clean`.
+    let installed = std::path::Path::new(&home).join(".local/bin/rusty-hosts");
+    let exe = if installed.exists() { installed } else { std::env::current_exe().expect("current_exe") };
+    let exe = exe.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.im-fran.rusty-hosts</string>
+<key>ProgramArguments</key><array><string>{exe}</string></array>
+<key>RunAtLoad</key><true/>
+<key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict></plist>
+"#
+    );
+    if let Err(e) = std::fs::create_dir_all(plist.parent().unwrap()).and_then(|_| std::fs::write(&plist, xml)) {
+        eprintln!("No se pudo escribir {}: {e}", plist.display());
+        std::process::exit(1);
+    }
+    println!("Inicio automático activado ({}). Se iniciará en tu próximo inicio de sesión.", plist.display());
     std::process::exit(0)
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--background") {
-        background();
+    match std::env::args().nth(1).as_deref() {
+        Some("stop") => stop(),
+        Some("enable") => autostart(true),
+        Some("disable") => autostart(false),
+        Some("--background") => background(),
+        Some("--install") => install(),
+        _ => {}
     }
+    // Una sola instancia: el DNS local ocupa un puerto fijo.
+    if std::net::UdpSocket::bind(("127.0.0.1", net::DNS_PORT)).is_err() {
+        eprintln!("Rusty Hosts ya está corriendo.");
+        std::process::exit(1);
+    }
+    let _ = std::fs::create_dir_all(config::dir());
+    let _ = std::fs::write(config::pidfile(), std::process::id().to_string());
     let routes: Routes = Default::default();
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.spawn({

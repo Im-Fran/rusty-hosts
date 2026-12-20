@@ -31,6 +31,17 @@ fn resolver_content() -> String {
     format!("nameserver 127.0.0.1\nport {}\n", crate::net::DNS_PORT)
 }
 
+/// TLDs cuyo /etc/resolver/<tld> es nuestro (contenido idéntico).
+pub fn our_resolvers() -> Vec<String> {
+    std::fs::read_dir("/etc/resolver")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| std::fs::read_to_string(e.path()).is_ok_and(|c| c == resolver_content()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect()
+}
+
 /// Borra los /etc/resolver/<tld> que creamos: sin la app, ese DNS no existe y el TLD dejaría de resolver.
 pub fn remove_resolvers(tlds: &[String]) {
     let paths: Vec<String> = tlds

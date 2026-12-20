@@ -77,7 +77,22 @@ cargo bg                                   # alias de: cargo run --release -- --
 ./target/release/rusty-hosts --background  # o el binario ya compilado
 ```
 
-No permite una segunda instancia. Se detiene con `pkill rusty-hosts` o **Salir** en el menubar. (`cargo run --release --background` tal cual no funciona: cargo exige el `--` antes de los flags del programa, de ahí el alias.)
+Para instalar el comando en `~/.local/bin` (verifica que esté en tu `PATH`):
+
+```bash
+cargo install-local   # alias de: cargo run --release -- --install
+rusty-hosts --background
+```
+
+No permite una segunda instancia. Se gestiona con:
+
+```bash
+rusty-hosts stop      # detiene la instancia en segundo plano (borra los /etc/resolver que creó)
+rusty-hosts enable    # inicio automático al iniciar sesión (LaunchAgent en ~/Library/LaunchAgents)
+rusty-hosts disable   # quita el inicio automático
+```
+
+También puedes usar **Salir** en el menubar. (`cargo run --release --background` tal cual no funciona: cargo exige el `--` antes de los flags del programa, de ahí el alias.)
 
 ### 3. Primer host
 

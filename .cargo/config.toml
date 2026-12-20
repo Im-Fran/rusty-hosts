@@ -1,3 +1,5 @@
 [alias]
 # cargo bg  ==  cargo run --release -- --background
 bg = "run --release -- --background"
+# cargo install-local  ==  build release and copy it to ~/.local/bin
+install-local = "run --release -- --install"

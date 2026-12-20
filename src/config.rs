@@ -19,6 +19,10 @@ pub fn dir() -> PathBuf {
     PathBuf::from(home).join("Library/Application Support/rusty-hosts")
 }
 
+pub fn pidfile() -> PathBuf {
+    dir().join("rusty-hosts.pid")
+}
+
 impl Config {
     pub fn load() -> Self {
         std::fs::read(dir().join("config.json"))

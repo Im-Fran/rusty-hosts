@@ -77,7 +77,22 @@ cargo bg                                   # alias for: cargo run --release -- -
 ./target/release/rusty-hosts --background  # or run the built binary directly
 ```
 
-It refuses to start a second instance. Stop it with `pkill rusty-hosts` or **Quit** in the menubar. (`cargo run --release --background` doesn't work as such: cargo needs the `--` before program flags, hence the alias.)
+To install the command in `~/.local/bin` (make sure it's on your `PATH`):
+
+```bash
+cargo install-local   # alias for: cargo run --release -- --install
+rusty-hosts --background
+```
+
+It refuses to start a second instance. Manage it with:
+
+```bash
+rusty-hosts stop      # stop the background instance (removes the /etc/resolver files it created)
+rusty-hosts enable    # start automatically at login (LaunchAgent in ~/Library/LaunchAgents)
+rusty-hosts disable   # remove the autostart
+```
+
+You can also use **Quit** in the menubar. (`cargo run --release --background` doesn't work as such: cargo needs the `--` before program flags, hence the alias.)
 
 ### 3. Your first host
 

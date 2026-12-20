@@ -1,0 +1,375 @@
+mod config;
+mod detect;
+mod net;
+mod system;
+mod ui;
+
+use config::Config;
+use detect::Detected;
+use net::Routes;
+use objc2::{class, msg_send, runtime::AnyObject};
+use std::collections::{HashMap, HashSet, VecDeque};
+use tao::dpi::{LogicalPosition, LogicalSize};
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, WindowBuilderExtMacOS, WindowExtMacOS};
+use tao::window::{Window, WindowBuilder, WindowId};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use wry::WebViewBuilder;
+
+enum Ev {
+    New(Detected),
+    Gone(u16),
+    Menu(MenuEvent),
+    Popup(String),
+    Settings(String),
+    Mapped { port: u16, host: String, open: bool },
+}
+
+struct Win {
+    window: Window,
+    view: wry::WebView,
+}
+
+fn make_win(
+    target: &EventLoopWindowTarget<Ev>,
+    proxy: &EventLoopProxy<Ev>,
+    html: String,
+    floating: bool,
+    mk: fn(String) -> Ev,
+) -> Win {
+    let (w, h) = if floating { (360.0, 236.0) } else { (440.0, 400.0) };
+    let mut b = WindowBuilder::new().with_inner_size(LogicalSize::new(w, h)).with_resizable(false);
+    if floating {
+        let m = target.primary_monitor();
+        let (pos, size) = m
+            .map(|m| {
+                let s = m.scale_factor();
+                (m.position().to_logical::<f64>(s), m.size().to_logical::<f64>(s))
+            })
+            .unwrap_or((LogicalPosition::new(0.0, 0.0), LogicalSize::new(1440.0, 900.0)));
+        b = b
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top(true)
+            .with_focused(false)
+            .with_visible_on_all_workspaces(true)
+            .with_has_shadow(false)
+            .with_position(LogicalPosition::new(pos.x + size.width - w - 8.0, pos.y + 30.0));
+    } else {
+        b = b.with_title("Rusty Hosts — Configuración");
+    }
+    let window = b.build(target).unwrap();
+    let p = proxy.clone();
+    let view = WebViewBuilder::new()
+        .with_html(html)
+        .with_transparent(floating)
+        .with_accept_first_mouse(true)
+        .with_ipc_handler(move |r| {
+            let _ = p.send_event(mk(r.body().clone()));
+        })
+        .build(&window)
+        .unwrap();
+    unsafe {
+        let ns = window.ns_window() as *mut AnyObject;
+        if floating {
+            // Por encima de todo (incluidas apps a pantalla completa) y en todos los Spaces.
+            let _: () = msg_send![ns, setLevel: 1000isize];
+            let _: () = msg_send![ns, setCollectionBehavior: (1usize << 0) | (1 << 4) | (1 << 8)];
+            let _: () = msg_send![ns, setHidesOnDeactivate: false];
+            let _: () = msg_send![ns, orderFrontRegardless];
+        } else {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let _: () = msg_send![app, activateIgnoringOtherApps: true];
+        }
+    }
+    Win { window, view }
+}
+
+fn tray_icon() -> Icon {
+    // Globo de 36px dibujado a mano; plantilla (negro + alfa) para que macOS lo tiña.
+    const N: usize = 36;
+    let (c, r) = (17.5f32, 14.0f32);
+    let mut px = vec![0u8; N * N * 4];
+    for y in 0..N {
+        for x in 0..N {
+            let (dx, dy) = (x as f32 - c, y as f32 - c);
+            let d = (dx * dx + dy * dy).sqrt();
+            let ring = (d - r).abs() < 1.2;
+            let equator = dy.abs() < 0.9 && d < r;
+            let (a, b) = (r * 0.45, r);
+            let meridian = ((dx / a).powi(2) + (dy / b).powi(2) - 1.0).abs() < 0.12;
+            if ring || equator || meridian {
+                px[(y * N + x) * 4 + 3] = 255;
+            }
+        }
+    }
+    Icon::from_rgba(px, N as u32, N as u32).unwrap()
+}
+
+struct App {
+    cfg: Config,
+    routes: Routes,
+    proxy: EventLoopProxy<Ev>,
+    active: HashMap<u16, String>,
+    live: HashSet<u16>,
+    pending: VecDeque<Detected>,
+    popup: Option<(Win, Detected)>,
+    settings: Option<Win>,
+    tray: Option<TrayIcon>,
+}
+
+impl App {
+    fn rebuild_menu(&self) {
+        let Some(tray) = &self.tray else { return };
+        let menu = Menu::new();
+        let mut hosts: Vec<_> = self.active.iter().collect();
+        hosts.sort();
+        if hosts.is_empty() {
+            let _ = menu.append(&MenuItem::new("Sin servidores activos", false, None));
+        }
+        for (port, host) in hosts {
+            let _ = menu.append(&MenuItem::with_id(format!("open:{host}"), format!("{host}  →  :{port}"), true, None));
+        }
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&MenuItem::with_id("settings", "Configuración…", true, None));
+        let _ = menu.append(&MenuItem::with_id("quit", "Salir de Rusty Hosts", true, None));
+        tray.set_menu(Some(Box::new(menu)));
+    }
+
+    fn show_next(&mut self, target: &EventLoopWindowTarget<Ev>) {
+        if self.popup.is_some() {
+            return;
+        }
+        if let Some(d) = self.pending.pop_front() {
+            let host = format!("{}.{}", d.name, self.cfg.tld);
+            let html = ui::popup(&d.name, d.port, &host);
+            self.popup = Some((make_win(target, &self.proxy, html, true, Ev::Popup), d));
+        }
+    }
+
+    /// Prepara DNS/CA en segundo plano (puede pedir contraseña) y registra la ruta.
+    fn activate(&self, d: Detected, host: String, open: bool) {
+        let (routes, proxy) = (self.routes.clone(), self.proxy.clone());
+        std::thread::spawn(move || {
+            let tld = host.rsplit('.').next().unwrap_or_default().to_string();
+            match system::ensure_resolver(&tld).and_then(|_| system::ensure_ca_trusted()) {
+                Ok(()) => {
+                    routes.write().unwrap().insert(host.clone(), d.addr);
+                    let _ = proxy.send_event(Ev::Mapped { port: d.port, host, open });
+                }
+                Err(e) => system::notify(&format!("No se pudo configurar {host}: {e}")),
+            }
+        });
+    }
+
+    fn render_settings(&self) {
+        if let Some(s) = &self.settings {
+            let st = serde_json::json!({ "tld": self.cfg.tld, "ignored": self.cfg.ignored }).to_string().replace('<', "\\u003c");
+            let _ = s.view.evaluate_script(&format!("render({st})"));
+        }
+    }
+
+    /// Devuelve true si hay que salir.
+    fn handle(&mut self, ev: Ev, target: &EventLoopWindowTarget<Ev>) -> bool {
+        match ev {
+            Ev::New(d) => {
+                self.live.insert(d.port);
+                let dup = self.active.contains_key(&d.port)
+                    || self.pending.iter().any(|p| p.port == d.port)
+                    || self.popup.as_ref().is_some_and(|(_, p)| p.port == d.port);
+                if !dup && !self.cfg.ignored.contains(&d.name) {
+                    self.pending.push_back(d);
+                    self.show_next(target);
+                }
+            }
+            Ev::Gone(port) => {
+                self.live.remove(&port);
+                if let Some(h) = self.active.remove(&port) {
+                    self.routes.write().unwrap().remove(&h);
+                }
+                self.pending.retain(|p| p.port != port);
+                if self.popup.as_ref().is_some_and(|(_, p)| p.port == port) {
+                    self.popup = None;
+                    self.show_next(target);
+                }
+                self.rebuild_menu();
+            }
+            Ev::Mapped { port, host, open } => {
+                if self.live.contains(&port) {
+                    if open {
+                        system::open_url(&format!("https://{host}"));
+                    }
+                    self.active.insert(port, host);
+                    self.rebuild_menu();
+                } else {
+                    self.routes.write().unwrap().remove(&host); // el puerto murió mientras se configuraba
+                }
+            }
+            Ev::Popup(msg) => {
+                let Some((_, d)) = self.popup.as_ref().map(|(w, d)| (w, d.clone())) else { return false };
+                match msg.split_once(':').unwrap_or((&msg, "")) {
+                    ("open", _) => {
+                        self.popup = None;
+                        let host = format!("{}.{}", d.name, self.cfg.tld);
+                        self.activate(d, host, true);
+                    }
+                    ("custom", v) => match config::clean_host(v, &self.cfg.tld) {
+                        Some(host) => {
+                            self.popup = None;
+                            self.activate(d, host, true);
+                        }
+                        None => {
+                            let _ = self.popup.as_ref().unwrap().0.view.evaluate_script("bad()");
+                            return false;
+                        }
+                    },
+                    ("ignore", _) => {
+                        self.popup = None;
+                        self.cfg.ignored.push(d.name.clone());
+                        self.cfg.save();
+                        self.pending.retain(|p| p.name != d.name);
+                        self.render_settings();
+                    }
+                    _ => self.popup = None,
+                }
+                self.show_next(target);
+            }
+            Ev::Settings(msg) => match msg.split_once(':').unwrap_or((&msg, "")) {
+                ("tld", v) if config::valid_tld(v) => {
+                    self.cfg.tld = v.to_string();
+                    self.cfg.save();
+                    self.render_settings();
+                }
+                ("tld", _) => {
+                    let _ = self.settings.as_ref().map(|s| s.view.evaluate_script("bad()"));
+                }
+                ("unignore", n) => {
+                    self.cfg.ignored.retain(|x| x != n);
+                    self.cfg.save();
+                    self.render_settings();
+                }
+                _ => {}
+            },
+            Ev::Menu(e) => match e.id.0.as_str() {
+                "quit" => return true,
+                "settings" => {
+                    if let Some(s) = &self.settings {
+                        s.window.set_focus();
+                    } else {
+                        let html = ui::settings(&self.cfg.tld, &self.cfg.ignored);
+                        self.settings = Some(make_win(target, &self.proxy, html, false, Ev::Settings));
+                    }
+                }
+                id => {
+                    if let Some(h) = id.strip_prefix("open:") {
+                        system::open_url(&format!("https://{h}"));
+                    }
+                }
+            },
+        }
+        false
+    }
+
+    fn window_closed(&mut self, id: WindowId) {
+        if self.settings.as_ref().is_some_and(|s| s.window.id() == id) {
+            self.settings = None;
+        }
+    }
+}
+
+fn main() {
+    let routes: Routes = Default::default();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.spawn({
+        let r = routes.clone();
+        async move {
+            if let Err(e) = net::serve_tls(r).await {
+                system::notify(&format!("Proxy HTTPS no disponible (¿puerto 443 ocupado?): {e}"));
+            }
+        }
+    });
+    rt.spawn({
+        let r = routes.clone();
+        async move {
+            if let Err(e) = net::serve_dns(r).await {
+                system::notify(&format!("DNS local no disponible: {e}"));
+            }
+        }
+    });
+
+    let mut event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
+    event_loop.set_activation_policy(ActivationPolicy::Accessory);
+    let proxy = event_loop.create_proxy();
+
+    let p = proxy.clone();
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e| {
+        let _ = p.send_event(Ev::Menu(e));
+    })));
+    let (p1, p2) = (proxy.clone(), proxy.clone());
+    detect::watch(
+        move |d| {
+            let _ = p1.send_event(Ev::New(d));
+        },
+        move |port| {
+            let _ = p2.send_event(Ev::Gone(port));
+        },
+    );
+
+    let mut app = App {
+        cfg: Config::load(),
+        routes,
+        proxy,
+        active: HashMap::new(),
+        live: HashSet::new(),
+        pending: VecDeque::new(),
+        popup: None,
+        settings: None,
+        tray: None,
+    };
+
+    event_loop.run(move |event, target, flow| {
+        let _keep_runtime = &rt;
+        *flow = ControlFlow::Wait;
+        match event {
+            Event::NewEvents(StartCause::Init) => {
+                // Menú de app mínimo para que Cmd+C/V funcionen en los campos de texto.
+                let bar = Menu::new();
+                let a = Submenu::with_items("Rusty Hosts", true, &[&PredefinedMenuItem::quit(None)]).unwrap();
+                let e = Submenu::with_items(
+                    "Edit",
+                    true,
+                    &[
+                        &PredefinedMenuItem::undo(None),
+                        &PredefinedMenuItem::redo(None),
+                        &PredefinedMenuItem::separator(),
+                        &PredefinedMenuItem::cut(None),
+                        &PredefinedMenuItem::copy(None),
+                        &PredefinedMenuItem::paste(None),
+                        &PredefinedMenuItem::select_all(None),
+                    ],
+                )
+                .unwrap();
+                let _ = bar.append_items(&[&a, &e]);
+                bar.init_for_nsapp();
+
+                app.tray = Some(
+                    TrayIconBuilder::new()
+                        .with_icon_templated(tray_icon())
+                        .with_tooltip("Rusty Hosts")
+                        .build()
+                        .unwrap(),
+                );
+                app.rebuild_menu();
+            }
+            Event::UserEvent(ev) => {
+                if app.handle(ev, target) {
+                    *flow = ControlFlow::Exit;
+                }
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => app.window_closed(window_id),
+            _ => {}
+        }
+    });
+}

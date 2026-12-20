@@ -1,0 +1,124 @@
+<div align="center">
+
+# 🦀 Rusty Hosts
+
+**App de menubar para macOS que detecta tus servidores de desarrollo locales y les asigna un dominio con HTTPS válido.**
+
+</div>
+
+---
+
+## 📖 Overview
+
+Rusty Hosts vigila los puertos HTTP que se abren en tu máquina (`80`, `3000`, `5173`, `8000`, `8080`…), toma el nombre de la carpeta donde corre el proceso y te ofrece publicarlo como un dominio local. Si tu proyecto vive en una carpeta `mi.utem` y corre en `0.0.0.0:8000`, puedes abrirlo en `https://mi.utem.dev` con certificado de confianza, sin tocar `/etc/hosts` ni configurar un nginx.
+
+El dominio existe solo mientras el puerto esté activo: cuando el servidor se cierra, el host se elimina. El TLD (`.dev` por defecto) se puede cambiar desde la configuración.
+
+Está escrito en Rust: `tao` + `wry` para la UI nativa, `tray-icon` para el menubar, y `tokio` + `rustls` para el DNS local y el proxy TLS.
+
+---
+
+## ✨ Features
+
+- **Detección automática** — Cada 2 s lista los puertos TCP en escucha (`lsof`), confirma que hablan HTTP y descarta bases de datos conocidas y procesos del sistema.
+- **Nombre por carpeta** — El host se deriva del directorio de trabajo del proceso (`mi.utem` → `mi.utem.dev`).
+- **Popup flotante** — Aparece sobre todas las apps y Spaces con tres acciones: abrir en `https://<proyecto>.<tld>`, abrir con una URL personalizada, o no volver a preguntar por ese proyecto.
+- **HTTPS real** — Una CA local genera un certificado por host al vuelo (SNI) y se confía en el llavero del usuario.
+- **Compatible con WebSockets/HMR** — El proxy copia bytes tras terminar TLS, sin parsear HTTP.
+- **DNS que no rompe internet** — Solo responde los hosts activos; el resto se reenvía al DNS del sistema, así los `.dev` reales siguen funcionando.
+- **Menú de estado** — Lista los hosts activos (clic para abrirlos) y da acceso a la configuración (TLD y proyectos ignorados).
+
+---
+
+## 🛠 Tech Stack
+
+| Capa | Tecnología |
+|------|-----------|
+| Lenguaje | Rust (edición 2024) |
+| Menubar / ventanas | `tray-icon`, `tao`, `wry` (WebView para el popup y la configuración) |
+| Red | `tokio`, `tokio-rustls` / `rustls` (backend `ring`) |
+| Certificados | `rcgen` |
+| Plataforma | macOS |
+
+---
+
+## 📋 Requirements
+
+- **macOS**
+- **Rust** con soporte para edición 2024 (1.85 o superior) — [rustup.rs](https://rustup.rs)
+- **Git**
+- El puerto **443** libre (si lo usa nginx, Docker u otro, el proxy no arranca y se avisa con una notificación)
+
+---
+
+## 🚀 Getting Started
+
+### 1. Clonar el repositorio
+
+```bash
+git clone https://github.com/Im-Fran/rusty-hosts.git
+cd rusty-hosts
+```
+
+### 2. Ejecutar
+
+```bash
+cargo run --release
+```
+
+El ícono aparece en el menubar y la app queda corriendo sin ícono en el Dock. No requiere variables de entorno.
+
+### 3. Primer host
+
+Levanta cualquier servidor HTTP desde una carpeta con el nombre de tu proyecto y acepta el popup. La primera vez, macOS te pedirá:
+
+1. **Contraseña de administrador**, una vez por TLD, para crear `/etc/resolver/<tld>` (apunta ese TLD al DNS local en `127.0.0.1:5391`).
+2. **Autorización para confiar la CA** (`~/Library/Application Support/rusty-hosts/ca.pem`) en tu llavero de usuario.
+
+> Firefox usa su propio almacén de certificados: importa `ca.pem` manualmente si lo usas.
+
+---
+
+## 🏗 Building for Production
+
+```bash
+cargo build --release
+```
+
+El binario queda en `target/release/rusty-hosts`.
+
+Para correr los tests (DNS, parsing de `lsof`, validación de hosts y un test extremo a extremo del proxy TLS con `curl`, que necesita el puerto 443 libre):
+
+```bash
+cargo test
+```
+
+---
+
+## ⚙️ Configuration
+
+Desde el ícono del menubar → **Configuración…**:
+
+| Opción | Default | Descripción |
+|--------|---------|-------------|
+| TLD | `dev` | Sufijo de los dominios generados (`<proyecto>.<tld>`). Los hosts activos conservan su dominio hasta que se cierra el puerto. |
+| Proyectos ignorados | ninguno | Proyectos marcados con "No volver a preguntar"; se pueden volver a habilitar desde aquí. |
+
+La configuración se guarda en `~/Library/Application Support/rusty-hosts/config.json`, junto a la CA local (`ca.pem`, `ca-key.pem`).
+
+---
+
+## 🧩 Cómo funciona
+
+```
+navegador ──DNS──▶ 127.0.0.1:5391 (host activo → 127.0.0.1, otros → DNS real)
+navegador ──TLS──▶ :443 (certificado por SNI firmado por la CA local) ──TCP──▶ puerto del proyecto
+```
+
+El proxy escucha en `0.0.0.0:443` porque macOS no permite puertos privilegiados en `127.0.0.1` sin root; las conexiones que no vienen de loopback se descartan.
+
+---
+
+<div align="center">
+Made with ☕ by <a href="https://franciscosolis.cl">Fran</a>
+</div>

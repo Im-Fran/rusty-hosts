@@ -304,7 +304,30 @@ impl App {
     }
 }
 
+/// `--background`: relanza el binario desvinculado de la terminal y termina.
+fn background() -> ! {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    // Si el puerto del DNS local ya está tomado, ya hay una instancia corriendo.
+    if std::net::UdpSocket::bind(("127.0.0.1", net::DNS_PORT)).is_err() {
+        eprintln!("Rusty Hosts ya está corriendo.");
+        std::process::exit(1);
+    }
+    let child = Command::new(std::env::current_exe().expect("current_exe"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0) // grupo propio: Ctrl-C o cerrar la terminal no lo mata
+        .spawn()
+        .expect("no se pudo lanzar en segundo plano");
+    println!("Rusty Hosts corriendo en segundo plano (pid {}). Para detenerlo: pkill rusty-hosts", child.id());
+    std::process::exit(0)
+}
+
 fn main() {
+    if std::env::args().any(|a| a == "--background") {
+        background();
+    }
     let routes: Routes = Default::default();
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.spawn({

@@ -70,6 +70,15 @@ cargo run --release
 
 El ícono aparece en el menubar y la app queda corriendo sin ícono en el Dock. No requiere variables de entorno.
 
+Para dejarla en segundo plano, desvinculada de la terminal:
+
+```bash
+cargo bg                                   # alias de: cargo run --release -- --background
+./target/release/rusty-hosts --background  # o el binario ya compilado
+```
+
+No permite una segunda instancia. Se detiene con `pkill rusty-hosts` o **Salir** en el menubar. (`cargo run --release --background` tal cual no funciona: cargo exige el `--` antes de los flags del programa, de ahí el alias.)
+
 ### 3. Primer host
 
 Levanta cualquier servidor HTTP desde una carpeta con el nombre de tu proyecto y acepta el popup. La primera vez, macOS te pedirá:

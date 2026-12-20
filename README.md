@@ -70,6 +70,15 @@ cargo run --release
 
 The icon shows up in the menubar and the app keeps running without a Dock icon. No environment variables are required.
 
+To keep it running in the background, detached from the terminal:
+
+```bash
+cargo bg                                   # alias for: cargo run --release -- --background
+./target/release/rusty-hosts --background  # or run the built binary directly
+```
+
+It refuses to start a second instance. Stop it with `pkill rusty-hosts` or **Quit** in the menubar. (`cargo run --release --background` doesn't work as such: cargo needs the `--` before program flags, hence the alias.)
+
 ### 3. Your first host
 
 Start any HTTP server from a folder named after your project and accept the popup. The first time, macOS will ask for:

@@ -20,6 +20,9 @@ pub fn home() -> PathBuf {
 }
 
 pub fn dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("RUSTY_HOSTS_DIR") {
+        return PathBuf::from(d); // pruebas
+    }
     #[cfg(target_os = "macos")]
     return home().join("Library/Application Support/rusty-hosts");
     #[cfg(target_os = "windows")]

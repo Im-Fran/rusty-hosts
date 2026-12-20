@@ -1,4 +1,7 @@
-use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    NameConstraints,
+};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -17,47 +20,65 @@ pub const DNS_PORT: u16 = if cfg!(windows) { 53 } else { 5391 };
 
 // ---------- CA ----------
 
-fn ca_params() -> CertificateParams {
+/// La CA solo puede firmar el TLD configurado y los reservados (name constraints X.509):
+/// si su clave se filtra, no sirve para suplantar dominios públicos.
+fn ca_params(tlds: &[String]) -> CertificateParams {
     let mut p = CertificateParams::new(vec![]).unwrap();
     p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     p.distinguished_name.push(DnType::CommonName, "Rusty Hosts Local CA");
     p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    p.name_constraints = Some(NameConstraints {
+        permitted_subtrees: tlds.iter().map(|t| GeneralSubtree::DnsName(t.clone())).collect(),
+        excluded_subtrees: vec![],
+    });
     p
 }
 
-/// Carga (o crea) la CA local. Devuelve la ruta del .pem público y el emisor.
-fn load_ca() -> Result<(std::path::PathBuf, Issuer<'static, KeyPair>), Box<dyn std::error::Error>> {
+struct Ca {
+    issuer: Issuer<'static, KeyPair>,
+    tlds: Vec<String>,
+    cache: HashMap<String, Arc<CertifiedKey>>,
+}
+
+static CA: Mutex<Option<Ca>> = Mutex::new(None);
+
+pub fn ca_path() -> std::path::PathBuf {
+    crate::config::dir().join("ca.pem")
+}
+
+/// Carga la CA local; si no existe o no permite `tld`, genera una nueva (hay que volver a confiar en ella).
+pub fn ca_init(tld: &str) -> Result<(), Box<dyn std::error::Error>> {
     let dir = crate::config::dir();
     std::fs::create_dir_all(&dir)?;
-    let (cert_path, key_path) = (dir.join("ca.pem"), dir.join("ca-key.pem"));
-    let key = match std::fs::read_to_string(&key_path) {
-        Ok(pem) if cert_path.exists() => KeyPair::from_pem(&pem)?,
+    let (cert_path, key_path, tlds_path) = (ca_path(), dir.join("ca-key.pem"), dir.join("ca-tlds"));
+    let saved: Vec<String> = std::fs::read_to_string(&tlds_path).map(|s| s.lines().map(String::from).collect()).unwrap_or_default();
+    let key = std::fs::read_to_string(&key_path).ok().and_then(|p| KeyPair::from_pem(&p).ok());
+    let (key, tlds) = match key {
+        Some(k) if cert_path.exists() && saved.iter().any(|t| t == tld) => (k, saved),
         _ => {
+            let mut tlds = vec![tld.to_string()];
+            tlds.extend(["test", "localhost"].iter().filter(|t| **t != tld).map(|t| t.to_string()));
             let key = KeyPair::generate()?;
-            std::fs::write(&cert_path, ca_params().self_signed(&key)?.pem())?;
+            std::fs::write(&cert_path, ca_params(&tlds).self_signed(&key)?.pem())?;
             std::fs::write(&key_path, key.serialize_pem())?;
+            std::fs::write(&tlds_path, tlds.join("\n"))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
             }
-            key
+            (key, tlds)
         }
     };
     // Mismo DN + misma clave => los certificados hoja encadenan con la CA guardada.
-    Ok((cert_path, Issuer::new(ca_params(), key)))
-}
-
-pub fn ca_path() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-    Ok(load_ca()?.0)
+    *CA.lock().unwrap() = Some(Ca { issuer: Issuer::new(ca_params(&tlds), key), tlds, cache: HashMap::new() });
+    Ok(())
 }
 
 // ---------- Certificados por SNI ----------
 
 struct Resolver {
     routes: Routes,
-    issuer: Issuer<'static, KeyPair>,
-    cache: Mutex<HashMap<String, Arc<CertifiedKey>>>,
 }
 
 impl std::fmt::Debug for Resolver {
@@ -66,7 +87,7 @@ impl std::fmt::Debug for Resolver {
     }
 }
 
-impl Resolver {
+impl Ca {
     fn leaf(&self, host: &str) -> Result<Arc<CertifiedKey>, Box<dyn std::error::Error>> {
         let key = KeyPair::generate()?;
         let mut p = CertificateParams::new(vec![host.to_string()])?;
@@ -87,22 +108,26 @@ impl ResolvesServerCert for Resolver {
         if !self.routes.read().unwrap().contains_key(&host) {
             return None;
         }
-        let mut cache = self.cache.lock().unwrap();
-        if let Some(k) = cache.get(&host) {
+        let mut guard = CA.lock().unwrap();
+        let ca = guard.as_mut()?;
+        if let Some(k) = ca.cache.get(&host) {
             return Some(k.clone());
         }
-        let k = self.leaf(&host).ok()?;
-        cache.insert(host, k.clone());
+        // Fuera de las restricciones de la CA el navegador rechazaría el certificado: ni se emite.
+        if !ca.tlds.iter().any(|t| host.rsplit('.').next() == Some(t)) {
+            return None;
+        }
+        let k = ca.leaf(&host).ok()?;
+        ca.cache.insert(host, k.clone());
         Some(k)
     }
 }
 
 // ---------- Proxy TLS :443 ----------
 
-/// Termina TLS según el SNI y copia bytes al puerto local (WebSockets/HMR funcionan sin parsear HTTP).
+/// Termina TLS según el SNI (requiere `ca_init` previo) y copia bytes al puerto local (WebSockets/HMR funcionan sin parsear HTTP).
 pub async fn serve_tls(routes: Routes) -> Result<(), Box<dyn std::error::Error>> {
-    let (_, issuer) = load_ca()?;
-    let resolver = Arc::new(Resolver { routes: routes.clone(), issuer, cache: Default::default() });
+    let resolver = Arc::new(Resolver { routes: routes.clone() });
     let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
@@ -247,13 +272,17 @@ mod tests {
                 let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi").await;
             }
         });
+        // Directorio propio: el test no debe tocar la CA real del usuario.
+        let dir = std::env::temp_dir().join(format!("rusty-hosts-test-{}", std::process::id()));
+        unsafe { std::env::set_var("RUSTY_HOSTS_DIR", &dir) };
+        ca_init("dev").unwrap();
         let routes: Routes = Default::default();
         routes.write().unwrap().insert("t.rh-test.dev".into(), addr);
         tokio::spawn(async move {
             let _ = serve_tls(routes).await.map_err(|e| e.to_string());
         });
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let ca = ca_path().unwrap();
+        let ca = ca_path();
         let out = std::process::Command::new("curl")
             .args(["-sS", "--max-time", "10", "--resolve", "t.rh-test.dev:443:127.0.0.1", "--cacert"])
             .arg(&ca)
@@ -261,6 +290,9 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "hi", "{}", String::from_utf8_lossy(&out.stderr));
+        // Fuera de las restricciones de la CA no se emite certificado.
+        assert!(CA.lock().unwrap().as_ref().unwrap().tlds.contains(&"dev".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

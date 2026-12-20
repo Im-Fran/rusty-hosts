@@ -76,6 +76,18 @@ pub fn powershell(script: &str) -> Option<String> {
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).to_string())
 }
 
+/// Marca de "CA ya confiada" (Linux y Windows): vale mientras sea más nueva que `ca.pem`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn trust_marker_fresh() -> bool {
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    mtime(&crate::config::dir().join("ca-trusted")).zip(mtime(&crate::net::ca_path())).is_some_and(|(m, c)| m >= c)
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn mark_trusted() -> Result<(), String> {
+    std::fs::write(crate::config::dir().join("ca-trusted"), "").map_err(|e| e.to_string())
+}
+
 pub use imp::*;
 
 // ===================================================================================== macOS
@@ -137,13 +149,19 @@ mod imp {
 
     /// Confía la CA local en el llavero del usuario (macOS pide autorización una vez).
     pub fn ensure_ca_trusted() -> Result<(), String> {
-        let ca = crate::net::ca_path().map_err(|e| e.to_string())?;
-        let ca = ca.to_string_lossy().to_string();
+        let ca = crate::net::ca_path().to_string_lossy().to_string();
         let trusted = Command::new("security").args(["verify-cert", "-c", &ca, "-p", "ssl"]).output().is_ok_and(|o| o.status.success());
         if trusted {
             return Ok(());
         }
         let kc = format!("{}/Library/Keychains/login.keychain-db", std::env::var("HOME").unwrap_or_default());
+        // Si había una CA anterior (p. ej. al cambiar de TLD), se retira para que solo quede la vigente.
+        for _ in 0..5 {
+            let gone = Command::new("security").args(["delete-certificate", "-c", "Rusty Hosts Local CA", "-t", &kc]).output();
+            if !gone.is_ok_and(|o| o.status.success()) {
+                break;
+            }
+        }
         let o = Command::new("security").args(["add-trusted-cert", "-r", "trustRoot", "-k", &kc, &ca]).output().map_err(|e| e.to_string())?;
         o.status.success().then_some(()).ok_or_else(|| String::from_utf8_lossy(&o.stderr).trim().to_string())
     }
@@ -259,6 +277,7 @@ mod imp {
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = Command::new("certutil").args(["-d", &db, "-N", "--empty-password"]).output();
             }
+            let _ = Command::new("certutil").args(["-d", &db, "-D", "-n", "Rusty Hosts Local CA"]).output(); // CA anterior
             let _ = Command::new("certutil")
                 .args(["-d", &db, "-A", "-t", "C,,", "-n", "Rusty Hosts Local CA", "-i"])
                 .arg(ca)
@@ -268,10 +287,8 @@ mod imp {
 
     /// Confía la CA en el almacén del sistema (polkit) y en los NSS del usuario (navegadores).
     pub fn ensure_ca_trusted() -> Result<(), String> {
-        let ca = crate::net::ca_path().map_err(|e| e.to_string())?;
-        let marker = crate::config::dir().join("ca-trusted");
-        let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        if mtime(&marker).zip(mtime(&ca)).is_some_and(|(m, c)| m >= c) {
+        let ca = crate::net::ca_path();
+        if trust_marker_fresh() {
             return Ok(());
         }
         import_nss(&ca);
@@ -286,7 +303,7 @@ mod imp {
             return Err("no se reconoce el almacén de certificados del sistema".into());
         };
         admin(&cmd)?;
-        std::fs::write(&marker, "").map_err(|e| e.to_string())
+        mark_trusted()
     }
 
     /// Los puertos <1024 requieren CAP_NET_BIND_SERVICE: si falla el bind a :443, se concede con `setcap` y se reinicia.
@@ -377,13 +394,17 @@ mod imp {
 
     /// Confía la CA en el almacén Root del usuario (Windows muestra su propio aviso de confirmación).
     pub fn ensure_ca_trusted() -> Result<(), String> {
-        let ca = crate::net::ca_path().map_err(|e| e.to_string())?;
-        let trusted = cmd("certutil").args(["-user", "-verifystore", "Root", "Rusty Hosts Local CA"]).output().is_ok_and(|o| o.status.success());
-        if trusted {
+        let ca = crate::net::ca_path();
+        if trust_marker_fresh() {
             return Ok(());
         }
+        // Retira una CA anterior (p. ej. al cambiar de TLD) antes de añadir la vigente.
+        let _ = cmd("certutil").args(["-user", "-delstore", "Root", "Rusty Hosts Local CA"]).output();
         let o = cmd("certutil").args(["-user", "-addstore", "Root"]).arg(&ca).output().map_err(|e| e.to_string())?;
-        o.status.success().then_some(()).ok_or_else(|| "no se confió en la CA (¿cancelaste el aviso de Windows?)".into())
+        if !o.status.success() {
+            return Err("no se confió en la CA (¿cancelaste el aviso de Windows?)".into());
+        }
+        mark_trusted()
     }
 
     /// Entrada en HKCU\...\Run.

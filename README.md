@@ -103,6 +103,8 @@ Start any HTTP server from a folder named after your project and accept the popu
 
 > Firefox uses its own certificate store: import `ca.pem` manually if you use it.
 
+The local CA is name-constrained: it can only sign your configured TLD plus `.test` and `.localhost`, so a leaked key can't impersonate public sites. Changing the TLD in settings regenerates the CA, and you'll be asked to trust it again. On start, any DNS configuration left by a previous unclean exit is removed (it would point to a DNS server that isn't running); that may show one extra password/UAC prompt.
+
 Custom URLs are limited to your configured TLD plus the reserved `.test` and `.localhost`, so a public TLD can never be hijacked. On quit, the app removes the `/etc/resolver/<tld>` files it created (one more admin prompt); otherwise that TLD would point to a DNS server that is no longer running.
 
 ---

@@ -103,6 +103,8 @@ Levanta cualquier servidor HTTP desde una carpeta con el nombre de tu proyecto y
 
 > Firefox usa su propio almacén de certificados: importa `ca.pem` manualmente si lo usas.
 
+La CA local tiene restricciones de nombre: solo puede firmar tu TLD configurado más `.test` y `.localhost`, así que una clave filtrada no sirve para suplantar sitios públicos. Cambiar el TLD en la configuración regenera la CA y se te pedirá confiar en ella otra vez. Al iniciar, se elimina la configuración DNS que haya dejado un cierre brusco anterior (apuntaría a un DNS que no está corriendo); eso puede mostrar un aviso extra de contraseña/UAC.
+
 Las URL personalizadas se limitan a tu TLD configurado más los reservados `.test` y `.localhost`, para no secuestrar nunca un TLD público. Al salir, la app elimina los `/etc/resolver/<tld>` que creó (otra petición de contraseña); si no, ese TLD apuntaría a un DNS que ya no corre.
 
 ---

@@ -290,6 +290,11 @@ impl App {
             }
             Ev::Settings(msg) => match msg.split_once(':').unwrap_or((&msg, "")) {
                 ("tld", v) if config::valid_tld(v) => {
+                    // La CA solo firma su lista de TLDs: se regenera (y se vuelve a confiar) si no incluye el nuevo.
+                    if let Err(e) = net::ca_init(v) {
+                        system::notify(&format!("No se pudo preparar la CA para .{v}: {e}"));
+                        return false;
+                    }
                     self.cfg.tld = v.to_string();
                     self.cfg.save();
                     self.render_settings();
@@ -459,6 +464,12 @@ fn main() {
     }
     let _ = std::fs::create_dir_all(config::dir());
     let _ = std::fs::write(config::pidfile(), std::process::id().to_string());
+    let cfg = Config::load();
+    // Lo que haya de una sesión anterior (cierre brusco) es huérfano: ningún DNS nuestro lo respalda.
+    system::remove_resolvers(&system::our_resolvers());
+    if let Err(e) = net::ca_init(&cfg.tld) {
+        system::notify(&format!("No se pudo preparar la CA local: {e}"));
+    }
     let routes: Routes = Default::default();
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.spawn({
@@ -499,7 +510,7 @@ fn main() {
     );
 
     let mut app = App {
-        cfg: Config::load(),
+        cfg,
         routes,
         proxy,
         active: HashMap::new(),

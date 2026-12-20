@@ -10,5 +10,5 @@ Instructions for AI agents working on Rusty Hosts.
 
 ## Project
 
-- Rust (edition 2024), macOS only. Run `cargo test` before committing; the TLS proxy test needs port 443 free.
+- Rust (edition 2024), macOS, Linux and Windows. Platform-specific code lives in `#[cfg(target_os = ...)]` blocks (`src/system.rs` `imp` modules, `src/detect.rs`, `src/main.rs`); keep all targets compiling (Linux can be checked in a `rust:1-bookworm` container with the GTK/WebKit dev packages; Windows with `cargo check --target x86_64-pc-windows-gnu --tests` there plus `gcc-mingw-w64-x86-64`). Run `cargo test` before committing; the TLS proxy test needs port 443 free.
 - License: GPL-3.0-only. Keep the `LICENSE` file and the `license` field in `Cargo.toml` in sync.

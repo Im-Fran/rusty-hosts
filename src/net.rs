@@ -12,7 +12,8 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 /// host -> dirección real del servidor de desarrollo.
 pub type Routes = Arc<RwLock<HashMap<String, SocketAddr>>>;
 
-pub const DNS_PORT: u16 = 5391;
+/// Windows (NRPT) no permite indicar puerto: el DNS local debe escuchar en el 53.
+pub const DNS_PORT: u16 = if cfg!(windows) { 53 } else { 5391 };
 
 // ---------- CA ----------
 
@@ -165,10 +166,29 @@ fn dns_answer(req: &[u8], known: impl Fn(&str) -> bool) -> Option<Vec<u8>> {
     Some(r)
 }
 
+/// DNS real del sistema. En Linux se prefiere el resolv.conf de systemd-resolved con los servidores
+/// reales: el stub 127.0.0.53 enrutaría nuestro TLD de vuelta a este mismo DNS (bucle).
+#[cfg(windows)]
 fn upstream() -> SocketAddr {
-    let ip = std::fs::read_to_string("/etc/resolv.conf")
-        .ok()
-        .and_then(|s| {
+    // ponytail: se consulta una vez; si cambias de red hay que reiniciar la app.
+    static UP: std::sync::OnceLock<IpAddr> = std::sync::OnceLock::new();
+    let ip = *UP.get_or_init(|| {
+        crate::system::powershell("(Get-DnsClientServerAddress -AddressFamily IPv4).ServerAddresses")
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse::<IpAddr>().ok())
+            .find(|ip| !ip.is_loopback())
+            .unwrap_or([1, 1, 1, 1].into())
+    });
+    SocketAddr::new(ip, 53)
+}
+
+#[cfg(not(windows))]
+fn upstream() -> SocketAddr {
+    let ip = ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"]
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(f).ok())
+        .find_map(|s| {
             s.lines()
                 .filter_map(|l| l.strip_prefix("nameserver")?.trim().parse::<IpAddr>().ok())
                 .find(|ip| !ip.is_loopback())

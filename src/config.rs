@@ -14,9 +14,30 @@ impl Default for Config {
     }
 }
 
+pub fn home() -> PathBuf {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    PathBuf::from(std::env::var(var).unwrap_or_default())
+}
+
 pub fn dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home).join("Library/Application Support/rusty-hosts")
+    #[cfg(target_os = "macos")]
+    return home().join("Library/Application Support/rusty-hosts");
+    #[cfg(target_os = "windows")]
+    return std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| home()).join("rusty-hosts");
+    #[cfg(target_os = "linux")]
+    return std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".config")).join("rusty-hosts");
+}
+
+/// Dónde `--install` deja el binario.
+pub fn bin_dir() -> PathBuf {
+    #[cfg(windows)]
+    return std::env::var("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|_| home()).join("Programs/rusty-hosts");
+    #[cfg(not(windows))]
+    return home().join(".local/bin");
+}
+
+pub fn bin_name() -> &'static str {
+    if cfg!(windows) { "rusty-hosts.exe" } else { "rusty-hosts" }
 }
 
 pub fn pidfile() -> PathBuf {

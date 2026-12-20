@@ -2,7 +2,7 @@
 
 # 🦀 Rusty Hosts
 
-**A macOS menubar app that detects your local dev servers and gives them a domain with valid HTTPS.**
+**A macOS, Linux and Windows menubar/tray app that detects your local dev servers and gives them a domain with valid HTTPS.**
 
 <sub>🇬🇧 English · [🇪🇸 Español](README.es.md)</sub>
 
@@ -40,13 +40,13 @@ It is written in Rust: `tao` + `wry` for the native UI, `tray-icon` for the menu
 | Menubar / windows | `tray-icon`, `tao`, `wry` (WebView for the popup and settings) |
 | Networking | `tokio`, `tokio-rustls` / `rustls` (`ring` backend) |
 | Certificates | `rcgen` |
-| Platform | macOS |
+| Platform | macOS, Linux (X11/Wayland, systemd-resolved), Windows 10/11 |
 
 ---
 
 ## 📋 Requirements
 
-- **macOS**
+- **macOS**, **Linux** with systemd-resolved (see [Linux](#-linux)) or **Windows 10/11** (see [Windows](#-windows))
 - **Rust** with 2024 edition support (1.85 or newer) — [rustup.rs](https://rustup.rs)
 - **Git**
 - Port **443** free (if nginx, Docker or something else uses it, the proxy won't start and a notification is shown)
@@ -107,6 +107,56 @@ Custom URLs are limited to your configured TLD plus the reserved `.test` and `.l
 
 ---
 
+## 🐧 Linux
+
+Works on desktop Linux that uses **systemd-resolved** (Ubuntu, Debian, Fedora, Arch with resolved enabled…), on X11 or Wayland.
+
+Build dependencies (Debian/Ubuntu; use the equivalents on other distros):
+
+```bash
+sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev
+```
+
+Runtime tools: `polkit` (`pkexec`, for the privileged steps), `iproute2` (`ss`), `libnss3-tools` (`certutil`, so Chrome/Chromium/Firefox trust the CA) and optionally `libnotify` (`notify-send`).
+
+| | macOS | Linux |
+|---|---|---|
+| Port detection | `lsof` | `ss` + `/proc` |
+| TLD → local DNS | `/etc/resolver/<tld>` | `resolvectl` on the `lo` link (`~<tld>` routing domain, runtime only) |
+| CA trust | login keychain | system store (`update-ca-certificates` / `update-ca-trust`) + NSS databases |
+| Port 443 | allowed on `0.0.0.0` | `setcap cap_net_bind_service` on the binary, asked once via polkit |
+| Autostart (`enable`) | LaunchAgent | `~/.config/autostart/rusty-hosts.desktop` |
+
+Notes:
+
+- Replacing the binary (a rebuild or `cargo install-local`) drops its capability, so the `setcap` prompt appears again on the next start.
+- GNOME needs the *AppIndicator* extension to show the tray icon.
+- On Wayland the compositor decides where the popup goes; run with `GDK_BACKEND=x11` for exact placement above other windows.
+
+---
+
+## 🪟 Windows
+
+Windows 10/11 with the **WebView2 runtime** (preinstalled on current systems) and the Rust MSVC toolchain.
+
+| | Windows |
+|---|---|
+| Port detection | `netstat -ano` (locale-independent) + the process working directory via `sysinfo` |
+| TLD → local DNS | A **NRPT** rule (`Add-DnsClientNrptRule`) pointing `.<tld>` to the local DNS, which listens on `127.0.0.1:53` (NRPT can't set a port) — one UAC prompt per TLD |
+| CA trust | Current-user `Root` store via `certutil -user -addstore` (Windows shows its own confirmation) |
+| Port 443 | No special permission needed |
+| Install (`--install`) | `%LOCALAPPDATA%\Programs\rusty-hosts\rusty-hosts.exe` (add it to your `PATH`) |
+| Autostart (`enable`) | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
+
+Notes:
+
+- Chrome and Edge use the Windows certificate store; Firefox has its own store, so import `ca.pem` there manually.
+- If something else already uses port 53 or 443 (Docker Desktop, IIS/`http.sys`…), the DNS or proxy won't start and a notification is shown.
+- `rusty-hosts stop` also removes the NRPT rules (UAC prompt). It force-kills the process, so `Quit` from the tray is the graceful option.
+- Started from a terminal, the app releases the console after launch; use `rusty-hosts --background` to get your prompt back.
+
+---
+
 ## 🏗 Building for Production
 
 ```bash
@@ -125,14 +175,14 @@ cargo test
 
 ## ⚙️ Configuration
 
-From the menubar icon → **Configuración…** (Settings):
+From the menubar/tray icon → **Configuración…** (Settings):
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | TLD | `dev` | Suffix of the generated domains (`<project>.<tld>`). Active hosts keep their domain until the port closes. |
 | Ignored projects | none | Projects marked "Don't ask again"; they can be re-enabled from here. |
 
-Settings are stored in `~/Library/Application Support/rusty-hosts/config.json`, next to the local CA (`ca.pem`, `ca-key.pem`).
+Settings are stored in `~/Library/Application Support/rusty-hosts/config.json` (macOS), `~/.config/rusty-hosts/config.json` (Linux) or `%APPDATA%\rusty-hosts\config.json` (Windows), next to the local CA (`ca.pem`, `ca-key.pem`).
 
 ---
 

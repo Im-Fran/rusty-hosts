@@ -7,16 +7,26 @@ mod ui;
 use config::Config;
 use detect::Detected;
 use net::Routes;
+#[cfg(target_os = "macos")]
 use objc2::{class, msg_send, runtime::AnyObject};
 use std::collections::{HashMap, HashSet, VecDeque};
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+#[cfg(target_os = "macos")]
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, WindowBuilderExtMacOS, WindowExtMacOS};
+#[cfg(target_os = "linux")]
+use tao::platform::unix::{WindowBuilderExtUnix, WindowExtUnix};
+#[cfg(windows)]
+use tao::platform::windows::WindowBuilderExtWindows;
 use tao::window::{Window, WindowBuilder, WindowId};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+#[cfg(target_os = "macos")]
+use tray_icon::menu::Submenu;
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use wry::WebViewBuilder;
+#[cfg(target_os = "linux")]
+use wry::WebViewBuilderExtUnix;
 
 enum Ev {
     New(Detected),
@@ -55,22 +65,36 @@ fn make_win(
             .with_always_on_top(true)
             .with_focused(false)
             .with_visible_on_all_workspaces(true)
-            .with_has_shadow(false)
             .with_position(LogicalPosition::new(pos.x + size.width - w - 8.0, pos.y + 30.0));
+        #[cfg(target_os = "macos")]
+        {
+            b = b.with_has_shadow(false);
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            b = b.with_skip_taskbar(true);
+        }
+        #[cfg(windows)]
+        {
+            b = b.with_undecorated_shadow(false);
+        }
     } else {
         b = b.with_title("Rusty Hosts — Configuración");
     }
     let window = b.build(target).unwrap();
     let p = proxy.clone();
-    let view = WebViewBuilder::new()
+    let wb = WebViewBuilder::new()
         .with_html(html)
         .with_transparent(floating)
         .with_accept_first_mouse(true)
         .with_ipc_handler(move |r| {
             let _ = p.send_event(mk(r.body().clone()));
-        })
-        .build(&window)
-        .unwrap();
+        });
+    #[cfg(not(target_os = "linux"))]
+    let view = wb.build(&window).unwrap();
+    #[cfg(target_os = "linux")]
+    let view = wb.build_gtk(window.default_vbox().expect("ventana GTK")).unwrap();
+    #[cfg(target_os = "macos")]
     unsafe {
         let ns = window.ns_window() as *mut AnyObject;
         if floating {
@@ -84,6 +108,10 @@ fn make_win(
             let _: () = msg_send![app, activateIgnoringOtherApps: true];
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    if !floating {
+        window.set_focus();
+    }
     Win { window, view }
 }
 
@@ -91,6 +119,7 @@ fn tray_icon() -> Icon {
     // Globo de 36px dibujado a mano; plantilla (negro + alfa) para que macOS lo tiña.
     const N: usize = 36;
     let (c, r) = (17.5f32, 14.0f32);
+    let shade = if cfg!(target_os = "macos") { 0 } else { 255 }; // macOS lo tiñe como plantilla
     let mut px = vec![0u8; N * N * 4];
     for y in 0..N {
         for x in 0..N {
@@ -101,7 +130,9 @@ fn tray_icon() -> Icon {
             let (a, b) = (r * 0.45, r);
             let meridian = ((dx / a).powi(2) + (dy / b).powi(2) - 1.0).abs() < 0.12;
             if ring || equator || meridian {
-                px[(y * N + x) * 4 + 3] = 255;
+                let i = (y * N + x) * 4;
+                px[i..i + 3].fill(shade);
+                px[i + 3] = 255;
             }
         }
     }
@@ -307,61 +338,72 @@ impl App {
 
 /// `--background`: relanza el binario desvinculado de la terminal y termina.
 fn background() -> ! {
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     // Si el puerto del DNS local ya está tomado, ya hay una instancia corriendo.
     if std::net::UdpSocket::bind(("127.0.0.1", net::DNS_PORT)).is_err() {
-        eprintln!("Rusty Hosts ya está corriendo.");
+        eprintln!("Rusty Hosts ya está corriendo (o el puerto DNS {} está en uso).", net::DNS_PORT);
         std::process::exit(1);
     }
-    let child = Command::new(std::env::current_exe().expect("current_exe"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0) // grupo propio: Ctrl-C o cerrar la terminal no lo mata
-        .spawn()
-        .expect("no se pudo lanzar en segundo plano");
+    let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0); // grupo propio: Ctrl-C o cerrar la terminal no lo mata
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0208); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
+    }
+    let child = cmd.spawn().expect("no se pudo lanzar en segundo plano");
     println!("Rusty Hosts corriendo en segundo plano (pid {}). Para detenerlo: rusty-hosts stop", child.id());
     std::process::exit(0)
 }
 
-/// `--install`: copia el binario a ~/.local/bin/rusty-hosts.
+/// `--install`: copia el binario a ~/.local/bin (macOS/Linux) o %LOCALAPPDATA%\Programs\rusty-hosts (Windows).
 fn install() -> ! {
-    let home = std::env::var("HOME").expect("HOME no definido");
-    let dir = std::path::Path::new(&home).join(".local/bin");
-    let dest = dir.join("rusty-hosts");
-    let res = std::fs::create_dir_all(&dir)
-        .and_then(|_| {
-            let _ = std::fs::remove_file(&dest); // archivo nuevo: macOS invalida la firma si se sobrescribe en sitio
-            std::fs::copy(std::env::current_exe()?, &dest)
-        });
+    let dir = config::bin_dir();
+    let dest = dir.join(config::bin_name());
+    let res = std::fs::create_dir_all(&dir).and_then(|_| {
+        let _ = std::fs::remove_file(&dest); // archivo nuevo: macOS invalida la firma si se sobrescribe en sitio
+        std::fs::copy(std::env::current_exe()?, &dest)
+    });
     if let Err(e) = res {
-        eprintln!("No se pudo instalar en {}: {e}", dest.display());
+        eprintln!("No se pudo instalar en {}: {e} (¿está corriendo? prueba `rusty-hosts stop`)", dest.display());
         std::process::exit(1);
     }
     println!("Instalado en {}", dest.display());
-    if !std::env::var("PATH").unwrap_or_default().split(':').any(|p| std::path::Path::new(p) == dir) {
-        println!("Agrega {} a tu PATH, p. ej.: export PATH=\"$HOME/.local/bin:$PATH\"", dir.display());
+    if !std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|p| p == dir) {
+        if cfg!(windows) {
+            println!("Agrega {} al PATH de tu usuario (Configuración > Variables de entorno).", dir.display());
+        } else {
+            println!("Agrega {} a tu PATH, p. ej.: export PATH=\"$HOME/.local/bin:$PATH\"", dir.display());
+        }
     }
     println!("Uso: rusty-hosts --background");
     std::process::exit(0)
 }
 
 fn running(pid: u32) -> bool {
-    std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim().ends_with("rusty-hosts"))
+    #[cfg(unix)]
+    let out = system::cmd("ps").args(["-p", &pid.to_string(), "-o", "comm="]).output();
+    #[cfg(windows)]
+    let out = system::cmd("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).output();
+    out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("rusty-hosts"))
 }
 
-/// `stop`: detiene la instancia en segundo plano y limpia /etc/resolver (pide contraseña si hay algo que borrar).
+/// `stop`: detiene la instancia en segundo plano y limpia la config DNS del sistema (pide permisos si hay algo que borrar).
 fn stop() -> ! {
     let pid = std::fs::read_to_string(config::pidfile()).ok().and_then(|s| s.trim().parse::<u32>().ok());
     let Some(pid) = pid.filter(|p| running(*p)) else {
         eprintln!("Rusty Hosts no está corriendo.");
         std::process::exit(1);
     };
-    let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+    #[cfg(unix)]
+    let _ = system::cmd("kill").arg(pid.to_string()).status();
+    #[cfg(windows)]
+    let _ = system::cmd("taskkill").args(["/PID", &pid.to_string(), "/F"]).status();
     for _ in 0..30 {
         if !running(pid) {
             break;
@@ -374,35 +416,19 @@ fn stop() -> ! {
     std::process::exit(0)
 }
 
-/// `enable` / `disable`: LaunchAgent que inicia la app al iniciar sesión.
+/// `enable` / `disable`: inicio automático al iniciar sesión (LaunchAgent, XDG autostart o clave Run).
 fn autostart(on: bool) -> ! {
-    let home = std::env::var("HOME").expect("HOME no definido");
-    let plist = std::path::Path::new(&home).join("Library/LaunchAgents/com.im-fran.rusty-hosts.plist");
-    if !on {
-        let _ = std::fs::remove_file(&plist);
-        println!("Inicio automático desactivado.");
-        std::process::exit(0)
-    }
     // Preferir la copia instalada: el binario de target/ desaparece con `cargo clean`.
-    let installed = std::path::Path::new(&home).join(".local/bin/rusty-hosts");
+    let installed = config::bin_dir().join(config::bin_name());
     let exe = if installed.exists() { installed } else { std::env::current_exe().expect("current_exe") };
-    let exe = exe.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    let xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Label</key><string>com.im-fran.rusty-hosts</string>
-<key>ProgramArguments</key><array><string>{exe}</string></array>
-<key>RunAtLoad</key><true/>
-<key>LimitLoadToSessionType</key><string>Aqua</string>
-</dict></plist>
-"#
-    );
-    if let Err(e) = std::fs::create_dir_all(plist.parent().unwrap()).and_then(|_| std::fs::write(&plist, xml)) {
-        eprintln!("No se pudo escribir {}: {e}", plist.display());
-        std::process::exit(1);
+    match system::set_autostart(on, &exe) {
+        Ok(f) if on => println!("Inicio automático activado ({}). Se iniciará en tu próximo inicio de sesión.", f.display()),
+        Ok(_) => println!("Inicio automático desactivado."),
+        Err(e) => {
+            eprintln!("No se pudo configurar el inicio automático: {e}");
+            std::process::exit(1);
+        }
     }
-    println!("Inicio automático activado ({}). Se iniciará en tu próximo inicio de sesión.", plist.display());
     std::process::exit(0)
 }
 
@@ -417,8 +443,19 @@ fn main() {
     }
     // Una sola instancia: el DNS local ocupa un puerto fijo.
     if std::net::UdpSocket::bind(("127.0.0.1", net::DNS_PORT)).is_err() {
-        eprintln!("Rusty Hosts ya está corriendo.");
+        eprintln!("Rusty Hosts ya está corriendo (o el puerto DNS {} está en uso).", net::DNS_PORT);
         std::process::exit(1);
+    }
+    #[cfg(target_os = "linux")]
+    system::ensure_low_ports();
+    #[cfg(windows)]
+    {
+        // Binario de consola (para que los subcomandos impriman); en modo app se suelta la consola.
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn FreeConsole() -> i32;
+        }
+        unsafe { FreeConsole() };
     }
     let _ = std::fs::create_dir_all(config::dir());
     let _ = std::fs::write(config::pidfile(), std::process::id().to_string());
@@ -441,7 +478,9 @@ fn main() {
         }
     });
 
+    #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
+    #[cfg(target_os = "macos")]
     event_loop.set_activation_policy(ActivationPolicy::Accessory);
     let proxy = event_loop.create_proxy();
 
@@ -477,29 +516,37 @@ fn main() {
         *flow = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => {
-                // Menú de app mínimo para que Cmd+C/V funcionen en los campos de texto.
-                let bar = Menu::new();
-                let a = Submenu::with_items("Rusty Hosts", true, &[&PredefinedMenuItem::quit(None)]).unwrap();
-                let e = Submenu::with_items(
-                    "Edit",
-                    true,
-                    &[
-                        &PredefinedMenuItem::undo(None),
-                        &PredefinedMenuItem::redo(None),
-                        &PredefinedMenuItem::separator(),
-                        &PredefinedMenuItem::cut(None),
-                        &PredefinedMenuItem::copy(None),
-                        &PredefinedMenuItem::paste(None),
-                        &PredefinedMenuItem::select_all(None),
-                    ],
-                )
-                .unwrap();
-                let _ = bar.append_items(&[&a, &e]);
-                bar.init_for_nsapp();
+                #[cfg(target_os = "macos")]
+                {
+                    // Menú de app mínimo para que Cmd+C/V funcionen en los campos de texto.
+                    let bar = Menu::new();
+                    let a = Submenu::with_items("Rusty Hosts", true, &[&PredefinedMenuItem::quit(None)]).unwrap();
+                    let e = Submenu::with_items(
+                        "Edit",
+                        true,
+                        &[
+                            &PredefinedMenuItem::undo(None),
+                            &PredefinedMenuItem::redo(None),
+                            &PredefinedMenuItem::separator(),
+                            &PredefinedMenuItem::cut(None),
+                            &PredefinedMenuItem::copy(None),
+                            &PredefinedMenuItem::paste(None),
+                            &PredefinedMenuItem::select_all(None),
+                        ],
+                    )
+                    .unwrap();
+                    let _ = bar.append_items(&[&a, &e]);
+                    bar.init_for_nsapp();
 
+                }
+
+                let builder = TrayIconBuilder::new();
+                #[cfg(target_os = "macos")]
+                let builder = builder.with_icon_templated(tray_icon());
+                #[cfg(not(target_os = "macos"))]
+                let builder = builder.with_icon(tray_icon());
                 app.tray = Some(
-                    TrayIconBuilder::new()
-                        .with_icon_templated(tray_icon())
+                    builder
                         .with_tooltip("Rusty Hosts")
                         .build()
                         .unwrap(),

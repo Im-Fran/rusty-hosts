@@ -2,7 +2,7 @@
 
 # 🦀 Rusty Hosts
 
-**App de menubar para macOS que detecta tus servidores de desarrollo locales y les asigna un dominio con HTTPS válido.**
+**App de menubar/bandeja para macOS, Linux y Windows que detecta tus servidores de desarrollo locales y les asigna un dominio con HTTPS válido.**
 
 <sub>🇪🇸 Español · [🇬🇧 English](README.md)</sub>
 
@@ -40,13 +40,13 @@ Está escrito en Rust: `tao` + `wry` para la UI nativa, `tray-icon` para el menu
 | Menubar / ventanas | `tray-icon`, `tao`, `wry` (WebView para el popup y la configuración) |
 | Red | `tokio`, `tokio-rustls` / `rustls` (backend `ring`) |
 | Certificados | `rcgen` |
-| Plataforma | macOS |
+| Plataforma | macOS, Linux (X11/Wayland, systemd-resolved), Windows 10/11 |
 
 ---
 
 ## 📋 Requirements
 
-- **macOS**
+- **macOS**, **Linux** con systemd-resolved (ver [Linux](#-linux)) o **Windows 10/11** (ver [Windows](#-windows))
 - **Rust** con soporte para edición 2024 (1.85 o superior) — [rustup.rs](https://rustup.rs)
 - **Git**
 - El puerto **443** libre (si lo usa nginx, Docker u otro, el proxy no arranca y se avisa con una notificación)
@@ -107,6 +107,56 @@ Las URL personalizadas se limitan a tu TLD configurado más los reservados `.tes
 
 ---
 
+## 🐧 Linux
+
+Funciona en Linux de escritorio con **systemd-resolved** (Ubuntu, Debian, Fedora, Arch con resolved activo…), en X11 o Wayland.
+
+Dependencias de compilación (Debian/Ubuntu; usa los equivalentes en otras distros):
+
+```bash
+sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev
+```
+
+Herramientas en ejecución: `polkit` (`pkexec`, para los pasos con privilegios), `iproute2` (`ss`), `libnss3-tools` (`certutil`, para que Chrome/Chromium/Firefox confíen en la CA) y, opcional, `libnotify` (`notify-send`).
+
+| | macOS | Linux |
+|---|---|---|
+| Detección de puertos | `lsof` | `ss` + `/proc` |
+| TLD → DNS local | `/etc/resolver/<tld>` | `resolvectl` sobre el enlace `lo` (dominio de enrutamiento `~<tld>`, solo en runtime) |
+| Confianza de la CA | llavero de login | almacén del sistema (`update-ca-certificates` / `update-ca-trust`) + bases NSS |
+| Puerto 443 | permitido en `0.0.0.0` | `setcap cap_net_bind_service` sobre el binario, una vez vía polkit |
+| Inicio automático (`enable`) | LaunchAgent | `~/.config/autostart/rusty-hosts.desktop` |
+
+Notas:
+
+- Reemplazar el binario (recompilar o `cargo install-local`) le quita la capacidad, así que el aviso de `setcap` vuelve a aparecer en el siguiente inicio.
+- GNOME necesita la extensión *AppIndicator* para mostrar el ícono de bandeja.
+- En Wayland el compositor decide dónde va el popup; usa `GDK_BACKEND=x11` para colocarlo exacto sobre otras ventanas.
+
+---
+
+## 🪟 Windows
+
+Windows 10/11 con el **runtime de WebView2** (viene preinstalado en sistemas actuales) y la toolchain MSVC de Rust.
+
+| | Windows |
+|---|---|
+| Detección de puertos | `netstat -ano` (independiente del idioma) + directorio de trabajo del proceso vía `sysinfo` |
+| TLD → DNS local | Una regla **NRPT** (`Add-DnsClientNrptRule`) que manda `.<tld>` al DNS local, que escucha en `127.0.0.1:53` (NRPT no permite indicar puerto) — un aviso de UAC por TLD |
+| Confianza de la CA | Almacén `Root` del usuario con `certutil -user -addstore` (Windows muestra su propia confirmación) |
+| Puerto 443 | No requiere permisos especiales |
+| Instalar (`--install`) | `%LOCALAPPDATA%\Programs\rusty-hosts\rusty-hosts.exe` (agrégalo al `PATH`) |
+| Inicio automático (`enable`) | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
+
+Notas:
+
+- Chrome y Edge usan el almacén de certificados de Windows; Firefox tiene el suyo, así que importa `ca.pem` ahí a mano.
+- Si algo ya usa el puerto 53 o 443 (Docker Desktop, IIS/`http.sys`…), el DNS o el proxy no arranca y se avisa con una notificación.
+- `rusty-hosts stop` también elimina las reglas NRPT (aviso de UAC). Mata el proceso a la fuerza, así que **Salir** desde la bandeja es la opción ordenada.
+- Si lo lanzas desde una terminal, la app suelta la consola al arrancar; usa `rusty-hosts --background` para recuperar el prompt.
+
+---
+
 ## 🏗 Building for Production
 
 ```bash
@@ -125,14 +175,14 @@ cargo test
 
 ## ⚙️ Configuration
 
-Desde el ícono del menubar → **Configuración…**:
+Desde el ícono del menubar/bandeja → **Configuración…**:
 
 | Opción | Default | Descripción |
 |--------|---------|-------------|
 | TLD | `dev` | Sufijo de los dominios generados (`<proyecto>.<tld>`). Los hosts activos conservan su dominio hasta que se cierra el puerto. |
 | Proyectos ignorados | ninguno | Proyectos marcados con "No volver a preguntar"; se pueden volver a habilitar desde aquí. |
 
-La configuración se guarda en `~/Library/Application Support/rusty-hosts/config.json`, junto a la CA local (`ca.pem`, `ca-key.pem`).
+La configuración se guarda en `~/Library/Application Support/rusty-hosts/config.json` (macOS), `~/.config/rusty-hosts/config.json` (Linux) o `%APPDATA%\rusty-hosts\config.json` (Windows), junto a la CA local (`ca.pem`, `ca-key.pem`).
 
 ---
 

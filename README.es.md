@@ -4,6 +4,8 @@
 
 **App de menubar para macOS que detecta tus servidores de desarrollo locales y les asigna un dominio con HTTPS válido.**
 
+<sub>🇪🇸 Español · [🇬🇧 English](README.md)</sub>
+
 </div>
 
 ---
@@ -76,6 +78,8 @@ Levanta cualquier servidor HTTP desde una carpeta con el nombre de tu proyecto y
 2. **Autorización para confiar la CA** (`~/Library/Application Support/rusty-hosts/ca.pem`) en tu llavero de usuario.
 
 > Firefox usa su propio almacén de certificados: importa `ca.pem` manualmente si lo usas.
+
+Las URL personalizadas se limitan a tu TLD configurado más los reservados `.test` y `.localhost`, para no secuestrar nunca un TLD público. Al salir, la app elimina los `/etc/resolver/<tld>` que creó (otra petición de contraseña); si no, ese TLD apuntaría a un DNS que ya no corre.
 
 ---
 

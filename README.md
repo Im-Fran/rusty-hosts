@@ -119,6 +119,12 @@ El proxy escucha en `0.0.0.0:443` porque macOS no permite puertos privilegiados 
 
 ---
 
+## 📄 License
+
+This project is licensed under the **GNU General Public License v3.0** — see the [LICENSE](LICENSE) file for details.
+
+---
+
 <div align="center">
 Made with ☕ by <a href="https://franciscosolis.cl">Fran</a>
 </div>

@@ -38,7 +38,11 @@ pub fn valid_tld(t: &str) -> bool {
     (2..=24).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
-/// Normaliza lo que escribe el usuario en "URL personalizada" a un hostname válido.
+/// TLDs reservados (RFC 2606/6761) permitidos además del configurado: evitan secuestrar TLDs públicos.
+const RESERVED_TLDS: &[&str] = &["test", "localhost"];
+
+/// Normaliza lo que escribe el usuario en "URL personalizada" a un hostname válido,
+/// bajo el TLD configurado o uno reservado.
 pub fn clean_host(input: &str, tld: &str) -> Option<String> {
     let s = input.trim().to_lowercase();
     let s = s.split("://").last()?.split(['/', ':', '?', '#']).next()?.to_string();
@@ -50,7 +54,9 @@ pub fn clean_host(input: &str, tld: &str) -> Option<String> {
     if !ok {
         return None;
     }
-    Some(if s.contains('.') { s } else { format!("{s}.{tld}") })
+    let host = if s.contains('.') { s } else { format!("{s}.{tld}") };
+    let last = host.rsplit('.').next()?;
+    (last == tld || RESERVED_TLDS.contains(&last)).then_some(host)
 }
 
 #[cfg(test)]
@@ -61,6 +67,9 @@ mod tests {
         assert_eq!(clean_host("https://Foo.test/x", "dev").as_deref(), Some("foo.test"));
         assert_eq!(clean_host("foo", "dev").as_deref(), Some("foo.dev"));
         assert_eq!(clean_host("a b", "dev"), None);
+        assert_eq!(clean_host("foo.dev", "dev").as_deref(), Some("foo.dev"));
+        assert_eq!(clean_host("google.com", "dev"), None);
+        assert_eq!(clean_host("x.localhost", "dev").as_deref(), Some("x.localhost"));
         assert!(valid_tld("dev") && !valid_tld("d") && !valid_tld("a.b"));
     }
 }

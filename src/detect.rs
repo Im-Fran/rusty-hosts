@@ -7,6 +7,7 @@ use std::time::Duration;
 #[derive(Clone, Debug)]
 pub struct Detected {
     pub port: u16,
+    pub pid: u32,
     pub addr: SocketAddr,
     pub name: String,
 }
@@ -85,7 +86,7 @@ fn inspect(l: &Listener) -> Option<Detected> {
         return None;
     }
     let name = project_name(&cwd(l.pid)?)?;
-    is_http(l.addr).then(|| Detected { port: l.port, addr: l.addr, name })
+    is_http(l.addr).then(|| Detected { port: l.port, pid: l.pid, addr: l.addr, name })
 }
 
 /// Sondea cada 2 s; avisa de puertos nuevos y de los que desaparecen.

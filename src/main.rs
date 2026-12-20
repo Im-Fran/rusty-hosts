@@ -24,7 +24,7 @@ enum Ev {
     Menu(MenuEvent),
     Popup(String),
     Settings(String),
-    Mapped { port: u16, host: String, open: bool },
+    Mapped { d: Detected, host: String, open: bool },
 }
 
 struct Win {
@@ -112,7 +112,10 @@ struct App {
     cfg: Config,
     routes: Routes,
     proxy: EventLoopProxy<Ev>,
-    active: HashMap<u16, String>,
+    /// puerto -> (host, proceso que lo originó)
+    active: HashMap<u16, (String, Detected)>,
+    /// TLDs para los que esta sesión instaló /etc/resolver
+    resolvers: HashSet<String>,
     live: HashSet<u16>,
     pending: VecDeque<Detected>,
     popup: Option<(Win, Detected)>,
@@ -125,11 +128,11 @@ impl App {
         let Some(tray) = &self.tray else { return };
         let menu = Menu::new();
         let mut hosts: Vec<_> = self.active.iter().collect();
-        hosts.sort();
+        hosts.sort_by_key(|(p, _)| **p);
         if hosts.is_empty() {
             let _ = menu.append(&MenuItem::new("Sin servidores activos", false, None));
         }
-        for (port, host) in hosts {
+        for (port, (host, _)) in hosts {
             let _ = menu.append(&MenuItem::with_id(format!("open:{host}"), format!("{host}  →  :{port}"), true, None));
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
@@ -157,7 +160,7 @@ impl App {
             match system::ensure_resolver(&tld).and_then(|_| system::ensure_ca_trusted()) {
                 Ok(()) => {
                     routes.write().unwrap().insert(host.clone(), d.addr);
-                    let _ = proxy.send_event(Ev::Mapped { port: d.port, host, open });
+                    let _ = proxy.send_event(Ev::Mapped { d, host, open });
                 }
                 Err(e) => system::notify(&format!("No se pudo configurar {host}: {e}")),
             }
@@ -176,6 +179,21 @@ impl App {
         match ev {
             Ev::New(d) => {
                 self.live.insert(d.port);
+                if let Some((host, old)) = self.active.get(&d.port).cloned() {
+                    if old.pid == d.pid {
+                        return false;
+                    }
+                    if old.name == d.name {
+                        // Mismo proyecto reiniciado (otro pid): se conserva el host.
+                        self.routes.write().unwrap().insert(host.clone(), d.addr);
+                        self.active.insert(d.port, (host, d));
+                        return false;
+                    }
+                    // Otro proceso tomó el puerto: la ruta anterior ya no es suya.
+                    self.routes.write().unwrap().remove(&host);
+                    self.active.remove(&d.port);
+                    self.rebuild_menu();
+                }
                 let dup = self.active.contains_key(&d.port)
                     || self.pending.iter().any(|p| p.port == d.port)
                     || self.popup.as_ref().is_some_and(|(_, p)| p.port == d.port);
@@ -186,7 +204,7 @@ impl App {
             }
             Ev::Gone(port) => {
                 self.live.remove(&port);
-                if let Some(h) = self.active.remove(&port) {
+                if let Some((h, _)) = self.active.remove(&port) {
                     self.routes.write().unwrap().remove(&h);
                 }
                 self.pending.retain(|p| p.port != port);
@@ -196,12 +214,15 @@ impl App {
                 }
                 self.rebuild_menu();
             }
-            Ev::Mapped { port, host, open } => {
-                if self.live.contains(&port) {
+            Ev::Mapped { d, host, open } => {
+                if self.live.contains(&d.port) {
                     if open {
                         system::open_url(&format!("https://{host}"));
                     }
-                    self.active.insert(port, host);
+                    if let Some(tld) = host.rsplit('.').next() {
+                        self.resolvers.insert(tld.to_string());
+                    }
+                    self.active.insert(d.port, (host, d));
                     self.rebuild_menu();
                 } else {
                     self.routes.write().unwrap().remove(&host); // el puerto murió mientras se configuraba
@@ -253,7 +274,11 @@ impl App {
                 _ => {}
             },
             Ev::Menu(e) => match e.id.0.as_str() {
-                "quit" => return true,
+                "quit" => {
+                    let tlds: Vec<String> = self.resolvers.iter().cloned().collect();
+                    system::remove_resolvers(&tlds);
+                    return true;
+                }
                 "settings" => {
                     if let Some(s) = &self.settings {
                         s.window.set_focus();
@@ -322,6 +347,7 @@ fn main() {
         routes,
         proxy,
         active: HashMap::new(),
+        resolvers: HashSet::new(),
         live: HashSet::new(),
         pending: VecDeque::new(),
         popup: None,

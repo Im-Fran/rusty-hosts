@@ -20,11 +20,29 @@ pub fn ensure_resolver(tld: &str) -> Result<(), String> {
         return Err(format!("TLD inválido: {tld}"));
     }
     let path = format!("/etc/resolver/{tld}");
-    let want = format!("nameserver 127.0.0.1\nport {}\n", crate::net::DNS_PORT);
+    let want = resolver_content();
     if std::fs::read_to_string(&path).is_ok_and(|c| c == want) {
         return Ok(());
     }
     admin(&format!("mkdir -p /etc/resolver && printf {} > {}", sh_quote(&want), sh_quote(&path)))
+}
+
+fn resolver_content() -> String {
+    format!("nameserver 127.0.0.1\nport {}\n", crate::net::DNS_PORT)
+}
+
+/// Borra los /etc/resolver/<tld> que creamos: sin la app, ese DNS no existe y el TLD dejaría de resolver.
+pub fn remove_resolvers(tlds: &[String]) {
+    let paths: Vec<String> = tlds
+        .iter()
+        .filter(|t| crate::config::valid_tld(t))
+        .map(|t| format!("/etc/resolver/{t}"))
+        .filter(|p| std::fs::read_to_string(p).is_ok_and(|c| c == resolver_content()))
+        .map(|p| sh_quote(&p))
+        .collect();
+    if !paths.is_empty() {
+        let _ = admin(&format!("rm -f {}", paths.join(" ")));
+    }
 }
 
 /// Confía la CA local en el llavero del usuario (macOS pide autorización una vez).

@@ -125,6 +125,20 @@ impl ResolvesServerCert for Resolver {
 
 // ---------- Proxy TLS :443 ----------
 
+/// Nombre del proceso que escucha en :443, para el aviso cuando el puerto está ocupado.
+pub fn port443_owner() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("lsof").args(["-nP", "-iTCP:443", "-sTCP:LISTEN", "-Fpc"]).output().ok()?;
+        let s = String::from_utf8_lossy(&out.stdout);
+        let pid = s.lines().find_map(|l| l.strip_prefix('p'))?;
+        let name = s.lines().find_map(|l| l.strip_prefix('c'))?;
+        Some(format!("{name} (PID {pid})"))
+    }
+    #[cfg(not(unix))]
+    None
+}
+
 /// Termina TLS según el SNI (requiere `ca_init` previo) y copia bytes al puerto local (WebSockets/HMR funcionan sin parsear HTTP).
 pub async fn serve_tls(routes: Routes) -> Result<(), Box<dyn std::error::Error>> {
     let resolver = Arc::new(Resolver { routes: routes.clone() });
@@ -137,7 +151,11 @@ pub async fn serve_tls(routes: Routes) -> Result<(), Box<dyn std::error::Error>>
     // macOS solo permite puertos <1024 sin root en 0.0.0.0; abajo se descartan los pares no locales.
     let listener = TcpListener::bind("0.0.0.0:443").await?;
     loop {
-        let (sock, peer) = listener.accept().await?;
+        // Un error transitorio (p. ej. EMFILE) no debe tumbar el proxy.
+        let Ok((sock, peer)) = listener.accept().await else {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            continue;
+        };
         if !peer.ip().is_loopback() {
             continue;
         }
